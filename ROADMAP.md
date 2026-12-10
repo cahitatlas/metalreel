@@ -53,6 +53,18 @@ Each is a few hours to a day.
 - [ ] **Remotion CLI drop-in:** `npx metalreel render` with the same flags as `npx remotion render`, published to npm. ([#20](https://github.com/cahitatlas/metalreel/issues/20))
 - [ ] **Prebuilt binaries:** a signed universal binary in GitHub Releases and a Homebrew formula, so Xcode is not required. ([#21](https://github.com/cahitatlas/metalreel/issues/21))
 
+## Stability
+
+Left over from the 0.1.1 stability audit (see [CHANGELOG](CHANGELOG.md)):
+
+- [ ] Memory guard for Chrome and WebKit's WebContent process; per-render decoder attribution ([#23](https://github.com/cahitatlas/metalreel/issues/23))
+- [ ] Hybrid: bound Chrome memory over long renders ([#24](https://github.com/cahitatlas/metalreel/issues/24))
+- [ ] WebKit fallback: recreate the web view periodically ([#25](https://github.com/cahitatlas/metalreel/issues/25))
+- [ ] Timeouts for the remaining blocking waits ([#26](https://github.com/cahitatlas/metalreel/issues/26))
+- [ ] Thrown errors instead of `fatalError` / `try!` in Layout and Painter ([#27](https://github.com/cahitatlas/metalreel/issues/27))
+- [ ] Disk hygiene: http cache purge, free-space check, bounded `--dump-ops` ([#28](https://github.com/cahitatlas/metalreel/issues/28))
+- [ ] Audio: compress volume ramps, pool tracks, check duration ([#29](https://github.com/cahitatlas/metalreel/issues/29))
+
 ## Ideas
 
 - [ ] **Neural Engine components:** on-device transcription for captions, face tracking for automatic reframing, background removal (Vision / Core ML), exposed as React components.
