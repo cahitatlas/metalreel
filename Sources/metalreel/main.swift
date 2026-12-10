@@ -2,6 +2,7 @@
 //
 //   metalreel render --bundle <dir> --comp <id> [--out x.mp4] [--frames a-b] [--props '{...}']
 //                    [--codec h264|hevc] [--bitrate 6M] [--still N --png out.png] [--no-webkit]
+//                    [--max-memory 8G] [--max-decoder-memory 6G] [--max-swap-growth 8G] [--no-memory-guard] [--background]
 //        native mode: JavaScriptCore + Yoga + Core Text + Metal + VideoToolbox. No Chrome.
 //   metalreel draw --out x.mp4 [--codec …] [--png-frame N --png out.png] < display-list.ndjson
 //        hybrid mode back end: paints the display list that js/hybrid/extract.mjs pulls out of Chrome.
@@ -19,16 +20,6 @@ let argv = CommandLine.arguments
 let command = argv.count > 1 ? argv[1] : "help"
 do { var i = 2; while i < argv.count { if argv[i].hasPrefix("--") { let k = String(argv[i].dropFirst(2)); if i + 1 < argv.count, !argv[i + 1].hasPrefix("--") { args[k] = argv[i + 1]; i += 2 } else { flags.insert(k); i += 1 } } else { i += 1 } } }
 
-/// Run async AVFoundation work to completion from synchronous code. The renderer stays on the real main
-/// thread (8 MB stack, and WebKit requires it); Swift task threads only have 512 KB of stack.
-func blocking<T>(_ f: @escaping () async throws -> T) throws -> T {
-	var result: Result<T, Error>?
-	let sem = DispatchSemaphore(value: 0)
-	Task.detached { do { result = .success(try await f()) } catch { result = .failure(error) }; sem.signal() }
-	sem.wait()
-	return try result!.get()
-}
-
 func usage() -> Never {
 	print("""
 	usage:
@@ -36,20 +27,29 @@ func usage() -> Never {
 	                   [--still N --png out.png] [--no-webkit] [--dump-ops file.ndjson]
 	  metalreel draw --out x.mp4 [--codec h264|hevc] [--bitrate 6M] [--png-frame N --png out.png]   (display list on stdin)
 	  metalreel compositions --bundle <dir>
+	render and draw also take:
+	  --max-memory 8G           stop (exit 3) if this process uses more (phys_footprint)       env METALREEL_MAX_MEMORY
+	  --max-decoder-memory 6G   ... if the video decoder service it uses grows past this        env METALREEL_MAX_DECODER_MEMORY
+	  --max-swap-growth 8G      ... if system swap grows by more than this during the render    env METALREEL_MAX_SWAP_GROWTH
+	  --no-memory-guard         no memory limits                                               env METALREEL_NO_MEMORY_GUARD=1
+	  --background              low priority (utility QoS, nice 10, low-priority GPU): other apps stay responsive
 	""")
 	exit(command == "help" || command == "--help" ? 0 : 1)
 }
 
-switch command {
-case "render": try renderNative()
-case "draw": try drawDisplayList()
-case "compositions":
-	guard let b = args["bundle"] else { usage() }
-	let rt = try JSRuntime(bundleDir: URL(fileURLWithPath: b))
-	try rt.loadBundle(inputProps: args["props"] ?? "{}", initialFrame: 0)
-	for id in try rt.listCompositions() { print(id) }
-default: usage()
-}
+if command == "render" || command == "draw" { Session.begin(background: flags.contains("background"), limits: .from(args: args, flags: flags)) }
+do {
+	switch command {
+	case "render": try renderNative()
+	case "draw": try drawDisplayList()
+	case "compositions":
+		guard let b = args["bundle"] else { usage() }
+		let rt = try JSRuntime(bundleDir: URL(fileURLWithPath: b))
+		try rt.loadBundle(inputProps: args["props"] ?? "{}", initialFrame: 0)
+		for id in try rt.listCompositions() { print(id) }
+	default: usage()
+	}
+} catch { fail("\(error)") } // removes the partial output
 
 // MARK: native mode
 func renderNative() throws {
@@ -115,8 +115,8 @@ func renderNative() throws {
 	}
 	let r = try blocking { try await enc.finish(audio: !flags.contains("muted")) }
 	let total = Date().timeIntervalSince(t0)
-	print(String(format: "DONE native %d frames in %.2f s (%.1f fps incl. boot %.2f s) → %@ %.1f MB, audio clips: %d | js %.2f s, layout %.2f s, paint-graph %.2f s, encode+audio %.2f s",
-	             r.frames, total, Double(r.frames) / total, tBoot, out.path, Double(r.bytes) / 1e6, r.audioClips, tJS, tLayout, tPaint, r.seconds - tJS - tLayout - tPaint))
+	print(String(format: "DONE native %d frames in %.2f s (%.1f fps incl. boot %.2f s) → %@ %.1f MB, audio clips: %d | js %.2f s, layout %.2f s, paint-graph %.2f s, encode+audio %.2f s | %@",
+	             r.frames, total, Double(r.frames) / total, tBoot, out.path, Double(r.bytes) / 1e6, r.audioClips, tJS, tLayout, tPaint, r.seconds - tJS - tLayout - tPaint, Monitor.shared.summary()))
 	if let fb = front.fallback, fb.renders + fb.hits > 0 { log("  WebKit fallback: \(fb.renders) renders, \(fb.hits) cache hits") }
 	Diagnostics.report()
 }
@@ -125,7 +125,7 @@ func renderNative() throws {
 func drawDisplayList() throws {
 	guard let outPath = args["out"] ?? args["png"] else { usage() }
 	guard let headLine = readLine(), let head = try? JSONSerialization.jsonObject(with: Data(headLine.utf8)) as? [String: Any] else { fail("missing header line") }
-	let W = (head["w"] as? Int) ?? 1080, H = (head["h"] as? Int) ?? 1920, FPS = (head["fps"] as? Int) ?? 30
+	let W = (head["w"] as? Int) ?? 1080, H = (head["h"] as? Int) ?? 1920, FPS = (head["fps"] as? Int) ?? 30, expected = head["count"] as? Int
 	let ctx = makeCIContext(halfFloat: args["format"] != "8")
 	let painter = Painter(width: Double(W), height: Double(H), fonts: FontRegistry(directory: args["fonts"].map { URL(fileURLWithPath: $0) }))
 	painter.ctx = ctx
@@ -158,6 +158,8 @@ func drawDisplayList() throws {
 		}
 		if !more { break }
 	}
+	// the stream ending early means Chrome or extract.mjs died: a short video must not replace the output
+	if let expected, enc.count != expected { fail("expected \(expected) frames from Chrome, got \(enc.count): the display list stream ended early (did Chrome or extract.mjs stop?)") }
 	let r = try blocking { try await enc.finish(audio: args["audio"] != "off") }
-	print(String(format: "DONE hybrid %d frames in %.2f s (%.1f fps) → %@ %.1f MB, audio clips: %d (waiting for Chrome %.1f s)", r.frames, r.seconds, Double(r.frames) / r.seconds, out.path, Double(r.bytes) / 1e6, r.audioClips, tRead))
+	print(String(format: "DONE hybrid %d frames in %.2f s (%.1f fps) → %@ %.1f MB, audio clips: %d (waiting for Chrome %.1f s) | %@", r.frames, r.seconds, Double(r.frames) / r.seconds, out.path, Double(r.bytes) / 1e6, r.audioClips, tRead, Monitor.shared.summary()))
 }

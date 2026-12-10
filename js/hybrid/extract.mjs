@@ -4,7 +4,8 @@
 // (SVG, canvas, clip-path, mask, non-native filters) are rendered only for that element as cached PNGs.
 // Output is NDJSON, one line per frame, consumed by `metalreel draw`.
 //
-// node extract.mjs --bundle <dir> --comp X --start 0 --count N --tabs 12 --w 1080 --h 1920 --fps 30 [--props '<serialized>'] --chrome <path> | metalreel draw --out x.mp4
+// node extract.mjs --bundle <dir> --comp X --start 0 --count N --tabs 12 --w 1080 --h 1920 --fps 30 [--props '<serialized>'] --chrome <path>
+//      [--raster-dir <dir>] [--background 1] | metalreel draw --out x.mp4
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -24,8 +25,26 @@ const COMP = {id: args.comp, width: +(args.w ?? 1080), height: +(args.h ?? 1920)
 const PROPS = args.props ?? '{}';
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const BUNDLE = path.resolve(args.bundle ?? path.join(HERE, 'bundle'));
-const RASTER_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'metalreel-raster-'));
+// Chrome-drawn PNGs (read by `draw` after we are done: the CLI passes --raster-dir and removes it when both have exited)
+const RASTER_DIR = args['raster-dir'] ? path.resolve(args['raster-dir']) : fs.mkdtempSync(path.join(os.tmpdir(), 'metalreel-raster-'));
+fs.mkdirSync(RASTER_DIR, {recursive: true});
+// Chrome profile: inside the CLI's raster dir (removed by the CLI even if we are SIGKILLed), else a temp dir of our own
+const PROFILE = args['raster-dir'] ? path.join(RASTER_DIR, '.chrome-profile') : fs.mkdtempSync(path.join(os.tmpdir(), 'metalreel-chrome-'));
 const log = (...a) => process.stderr.write(a.join(' ') + '\n');
+if (args.background) os.setPriority(10); // before Chrome starts: its processes inherit it
+// Cleanup on every way out (done, error, signal, broken pipe): kill Chrome's process group, remove its profile, and on
+// failure the PNGs too (on success they are still needed by `draw`).
+let browser = null;
+process.on('exit', (code) => {
+	const pid = browser?.process()?.pid;
+	if (pid && browser.process().exitCode === null) { try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch {} } }
+	fs.rmSync(PROFILE, {recursive: true, force: true});
+	if (code !== 0) fs.rmSync(RASTER_DIR, {recursive: true, force: true});
+});
+for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => process.exit(130));
+process.on('unhandledRejection', (e) => { log('extract: ' + (e?.stack ?? e)); process.exit(1); });
+process.on('uncaughtException', (e) => { log('extract: ' + (e?.stack ?? e)); process.exit(1); });
+process.stdout.on('error', () => process.exit(1)); // draw is gone (EPIPE)
 const warnings = new Map();
 const extraWaits = new Map(); // tab → number of extra waits caused by stale frames
 const warn = (s) => warnings.set(s, (warnings.get(s) ?? 0) + 1);
@@ -57,8 +76,9 @@ const toLocalPath = (url) => {
 	try { return fs.realpathSync(p); } catch { return p; }
 };
 
-const browser = await puppeteer.launch({
-	executablePath: CHROME, headless: 'shell',
+browser = await puppeteer.launch({
+	// pipe: CDP over stdio, so Chrome exits with us even when we are SIGKILLed; signals are handled above
+	executablePath: CHROME, headless: 'shell', userDataDir: PROFILE, pipe: true, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
 	args: ['--no-sandbox', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
 		'--font-render-hinting=none', '--force-color-profile=srgb', '--hide-scrollbars', '--mute-audio', '--disable-ipc-flooding-protection',
 		'--disable-features=IsolateOrigins,site-per-process,LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights'],
@@ -75,7 +95,7 @@ async function makeTab(initialFrame) {
 		window.process = window.process || {}; window.process.env = window.process.env || {}; window.process.env.NODE_ENV = 'production';
 		window.remotion_inputProps = props; window.remotion_initialFrame = f0; window.remotion_attempt = 1; window.remotion_proxyPort = port;
 		window.remotion_audioEnabled = true; window.remotion_videoEnabled = true; window.remotion_logLevel = 'warn';
-		window.__blobInfo = {};
+		window.__blobInfo = {}; // only the entries since the last seek(); Node keeps the full map per tab
 		// capture the font files Remotion loads (the Swift side uses the same files)
 		window.__fonts = [];
 		const abUrl = new WeakMap();
@@ -159,7 +179,8 @@ const seek = (page, f, fontCount) => page.evaluate(async (f, id, fontCount) => {
 		if (m) css.push({family: r.style.getPropertyValue('font-family').replace(/^["']|["']$/g, ''), url: new URL(m[1], ss.href ?? location.href).href, w: r.style.getPropertyValue('font-weight') || 'normal', s: r.style.getPropertyValue('font-style') || 'normal', u: r.style.getPropertyValue('unicode-range') || ''});
 	} }
 	const allFonts = [...window.__fonts, ...css];
-	return {blobInfo: window.__blobInfo, assets, fonts: allFonts.length !== fontCount ? allFonts : null, stale: window.__stale ?? 0, extra: window.__extra ?? 0};
+	const blobInfo = window.__blobInfo; window.__blobInfo = {};
+	return {blobInfo, assets, fonts: allFonts.length !== fontCount ? allFonts : null, stale: window.__stale ?? 0, extra: window.__extra ?? 0};
 }, f, COMP.id, fontCount);
 
 // ── DOMSnapshot → simple display list ────────────────────────────────────────
@@ -363,9 +384,11 @@ async function tab(k) {
 	if (!frames.length) return;
 	const {page, cdp} = await makeTab(frames[0]);
 	let fontCount = -1;
+	const blobInfo = {};
 	for (const f of frames) {
 		while (f - nextFrame > 4 * TABS || process.stdout.writableLength > 8e6) await new Promise((r) => setTimeout(r, 5));
-		const {blobInfo, assets, fonts, stale, extra} = await seek(page, f, fontCount); if (stale) warn('stale frame (wait limit)'); extraWaits.set(page, extra);
+		const {blobInfo: newBlobs, assets, fonts, stale, extra} = await seek(page, f, fontCount); if (stale) warn('stale frame (wait limit)'); extraWaits.set(page, extra);
+		Object.assign(blobInfo, newBlobs);
 		let newFonts = [];
 		if (fonts) { fontCount = fonts.length; newFonts = await prepareFonts(fonts); }
 		// the font line is written immediately, without waiting for ordering: no frame using this font can have been written before it

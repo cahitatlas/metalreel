@@ -36,3 +36,7 @@ The frame loop runs on the main thread with no run loop, so the main autorelease
 ## Reader reopen crash (found by the soak test)
 
 `MemorySoak` with `--props '{"pip":true,"pipLoop":3}'` (a seek every 3 frames, i.e. a new `AVAssetReader` + prefetch thread each time): the baseline and the pool-only build were killed by SIGSEGV within the first 600 frames (`stress-head`, `stress-poolonly`; crash in `-[AVAssetReaderOutput copyNextSampleBuffer]` on a prefetch thread). The old reader was cancelled and released on the main thread while its prefetch thread could still be inside `copyNextSampleBuffer`, and an output does not keep its reader alive. With the prefetch thread owning, cancelling and releasing its reader, 20,000 frames with ~6,700 reopens completed (`stress-after`: 41.1 fps, decoder ≤ 273 MB, metalreel ≤ 359 MB, ≤ 40 threads).
+
+## After the stability changes (0.1.1)
+
+`after-hardening`: the full 46,000-frame `MemorySoak` again with the memory guard, the byte-bounded caches, atomic output and the new QoS default in place. 291.5 fps; metalreel 305–355 MB and the decoder 204–271 MB over 157 samples, 35–40 threads, no swap growth. The DONE line reports `peak memory: metalreel 359 MB, decoder 256 MB, swap +0 MB`.

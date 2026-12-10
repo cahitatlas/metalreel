@@ -1,6 +1,7 @@
 // WebKit fallback: anything the native painter can't draw (SVG, clip-path, mask, drop-shadow, …) is
 // rendered by WebKit — only that element, at its exact on-screen transform — and returned as a PNG.
-// Results are cached by content, so a static logo or an SVG that repeats is rendered once.
+// Results are cached by content, so a static logo or an SVG that repeats is rendered once. The PNG cache is bounded: per run
+// (LRU, 2,000 files / 1 GB; an evicted PNG is deleted) and on disk across runs (pruned to 512 MB at start, oldest first).
 import Foundation
 import AppKit
 import WebKit
@@ -10,14 +11,16 @@ import CryptoKit
 final class WebFallback: NSObject, WKNavigationDelegate {
 	private var web: WKWebView!
 	private var window: NSWindow!
-	private var loaded = false
+	private var loaded = false, navigation: WKNavigation?
 	private let dir: URL
 	private(set) var renders = 0, hits = 0
-	private var memo: [String: String] = [:]
+	private let memo = ByteLRU<String>(maxBytes: 1 << 30, maxCount: 2000) // key → PNG path; cost = file size
 
 	override init() {
 		dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("MetalReel/fallback", isDirectory: true)
 		try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+		WebFallback.prune(dir, keep: 512 << 20)
+		memo.onEvict = { try? FileManager.default.removeItem(atPath: $0) }
 		super.init()
 		_ = NSApplication.shared
 		NSApp.setActivationPolicy(.prohibited)
@@ -33,9 +36,24 @@ final class WebFallback: NSObject, WKNavigationDelegate {
 		window.orderBack(nil)
 	}
 
-	func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { loaded = true }
-	func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { loaded = true }
-	func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { loaded = true }
+	// only the current page counts: a late callback from a timed-out earlier load must not release the next snapshot early
+	func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { if navigation === self.navigation { loaded = true } }
+	func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { if navigation === self.navigation { loaded = true } }
+	func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { if navigation === self.navigation { loaded = true } }
+
+	/// Delete leftover .html files and the oldest PNGs until the cache holds at most `keep` bytes.
+	static func prune(_ dir: URL, keep: Int) {
+		let fm = FileManager.default
+		guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
+		var pngs: [(URL, Date, Int)] = []
+		for f in files {
+			if f.pathExtension == "html" { try? fm.removeItem(at: f); continue }
+			let v = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+			pngs.append((f, v?.contentModificationDate ?? .distantPast, v?.fileSize ?? 0))
+		}
+		var total = pngs.reduce(0) { $0 + $1.2 }
+		for (f, _, size) in pngs.sorted(by: { $0.1 < $1.1 }) where total > keep { try? fm.removeItem(at: f); total -= size }
+	}
 
 	private func spin(_ cond: () -> Bool, timeout: Double = 15) -> Bool {
 		let t0 = Date()
@@ -49,14 +67,18 @@ final class WebFallback: NSObject, WKNavigationDelegate {
 			"font-family:\(c.fontFamily);font-size:\(c.fontSize)px;font-weight:\(Int(c.fontWeight));font-style:\(c.italic ? "italic" : "normal");color:\(CSS.computed(c.color));letter-spacing:\(c.letterSpacing)px;text-align:\(c.textAlign);white-space:\(c.whiteSpace)"
 		let page = "<!doctype html><html><head><meta charset=utf-8><style>\(fontFaces) html,body{margin:0;padding:0;background:transparent;overflow:hidden;width:\(Int(size.width))px;height:\(Int(size.height))px} *{box-sizing:border-box}</style></head><body><div style=\"\(wrapper)\">\(html)</div></body></html>"
 		let key = Insecure.SHA1.hash(data: Data((page + "\(size)").utf8)).map { String(format: "%02x", $0) }.joined()
-		if let p = memo[key] { hits += 1; return p }
+		if let p = memo.get(key) { hits += 1; return p }
 		let png = dir.appendingPathComponent(key + ".png")
-		if FileManager.default.fileExists(atPath: png.path) { memo[key] = png.path; hits += 1; return png.path }
+		if let size = (try? FileManager.default.attributesOfItem(atPath: png.path))?[.size] as? Int {
+			try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: png.path) // recently used: kept by prune()
+			memo.set(key, png.path, cost: size); hits += 1; return png.path
+		}
 		let htmlURL = dir.appendingPathComponent(key + ".html")
 		try? page.write(to: htmlURL, atomically: true, encoding: .utf8)
+		defer { try? FileManager.default.removeItem(at: htmlURL) }
 		window.setContentSize(size); web.frame = CGRect(origin: .zero, size: size)
 		loaded = false
-		web.loadFileURL(htmlURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
+		navigation = web.loadFileURL(htmlURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
 		guard spin({ loaded }) else { return nil }
 		// wait for web fonts + one paint
 		var fontsReady = false
@@ -76,9 +98,9 @@ final class WebFallback: NSObject, WKNavigationDelegate {
 		ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
 		guard let img = ctx.makeImage(), let dst = CGImageDestinationCreateWithURL(png as CFURL, "public.png" as CFString, 1, nil) else { return nil }
 		CGImageDestinationAddImage(dst, img, nil); CGImageDestinationFinalize(dst)
-		try? FileManager.default.removeItem(at: htmlURL)
 		renders += 1
-		memo[key] = png.path
+		if renders == 500 { log("  [warn] WebKit fallback: 500 distinct elements rendered so far (animated SVG, clip-path, mask…); each takes a WebKit page load. For long renders of such content, --mode hybrid is much faster.") }
+		memo.set(key, png.path, cost: ((try? FileManager.default.attributesOfItem(atPath: png.path))?[.size] as? Int) ?? 0)
 		return png.path
 	}
 }

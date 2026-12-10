@@ -3,6 +3,7 @@
 //
 //   node js/cli/metalreel.mjs render <CompositionId> --project <remotion project dir> [--mode native|hybrid]
 //        [--frames a-b] [--out file.mp4] [--codec h264|hevc] [--bitrate 6M] [--props '{"x":1}'] [--tabs 8]
+//        [--max-memory 8G] [--max-decoder-memory 6G] [--max-swap-growth 8G] [--no-memory-guard] [--background]
 //   node js/cli/metalreel.mjs still <CompositionId> --project <dir> --frame 30 --png out.png [--mode native|hybrid]
 //   node js/cli/metalreel.mjs compositions --project <dir>
 //
@@ -27,7 +28,10 @@ const die = (m) => { console.error('metalreel: ' + m); process.exit(1); };
 if (!['render', 'still', 'compositions'].includes(cmd)) die(`usage:
   metalreel render <CompositionId> --project <dir> [--mode native|hybrid] [--frames a-b] [--out file.mp4]
                    [--props '{"k":1}'] [--codec h264|hevc] [--bitrate 6M] [--muted] [--no-webkit] [--dump-ops file.ndjson]
+                   [--max-memory 8G] [--max-decoder-memory 6G] [--max-swap-growth 8G] [--no-memory-guard] [--background]
                    [--chrome <path>] [--tabs N]   (hybrid only)
+    memory guard: the render stops (exit code 3) and removes its partial output if the renderer, the video decoder
+    service or system swap growth passes the limit (defaults 8G / 6G / 8G); --background renders at low priority
   metalreel still <CompositionId> --project <dir> --frame N --png out.png [--mode native|hybrid]
   metalreel compositions --project <dir>`);
 const PROJECT = path.resolve(opt.project ?? process.cwd());
@@ -61,11 +65,17 @@ if (!fs.existsSync(path.join(BUNDLE, 'index.html'))) {
 	process.stderr.write(`bundling ${path.relative(process.cwd(), ENTRY)} (${MODE})…\n`);
 	for (const d of fs.existsSync(CACHE) ? fs.readdirSync(CACHE) : []) if (d.startsWith(`bundle-${MODE}-`)) fs.rmSync(path.join(CACHE, d), {recursive: true, force: true});
 	fs.mkdirSync(CACHE, {recursive: true});
+	// bundle into a temp dir and rename it when complete: an interrupted bundling never leaves a half-written bundle
+	// that the existsSync(index.html) check above would trust
+	const TMP = `${BUNDLE}.tmp-${process.pid}`;
+	process.on('exit', () => fs.rmSync(TMP, {recursive: true, force: true}));
 	const {bundle} = require('@remotion/bundler');
 	const webpackOverride = MODE !== 'native' ? (c) => c : (c) => ({
 		...c, resolve: {...c.resolve, alias: {...(c.resolve?.alias ?? {}), 'react-dom/client$': SHIM, 'react-dom$': SHIM}},
 	});
-	await bundle({entryPoint: ENTRY, rootDir: PROJECT, outDir: BUNDLE, publicDir: path.join(PROJECT, 'public'), symlinkPublicDir: true, enableCaching: true, onProgress: () => {}, webpackOverride});
+	await bundle({entryPoint: ENTRY, rootDir: PROJECT, outDir: TMP, publicDir: path.join(PROJECT, 'public'), symlinkPublicDir: true, enableCaching: true, onProgress: () => {}, webpackOverride});
+	fs.rmSync(BUNDLE, {recursive: true, force: true});
+	fs.renameSync(TMP, BUNDLE);
 	process.stderr.write(`bundled in ${elapsed()}\n`);
 }
 
@@ -79,17 +89,35 @@ if (!fs.existsSync(BIN) || Math.max(...swiftSources.map((f) => fs.statSync(f).mt
 }
 
 const passthrough = (keys) => keys.flatMap((k) => (opt[k] !== undefined && opt[k] !== true ? ['--' + k, String(opt[k])] : opt[k] === true ? ['--' + k] : []));
-const run = (bin, a, extra = {}) => new Promise((res) => { const p = spawn(bin, a, {stdio: ['ignore', 'inherit', 'inherit'], ...extra}); p.on('close', (c, sig) => res(exitCode(c, sig))); });
+const GUARD = ['max-memory', 'max-decoder-memory', 'max-swap-growth', 'no-memory-guard', 'background'];
+// Children are stopped with us: SIGINT/SIGTERM/SIGHUP are forwarded (each child removes its partial output and temp files),
+// then we wait for them, killing whatever is still running after 10 s. Without this, `kill <node pid>` from a harness or
+// an editor would leave the renderer and Chrome running.
+const children = new Set();
+let stopping = false;
+for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => {
+	if (stopping) return; stopping = true;
+	for (const c of children) try { c.kill(s); } catch {}
+	setTimeout(() => { for (const c of children) try { c.kill('SIGKILL'); } catch {} process.exit(130); }, 10000).unref();
+	const wait = () => (children.size ? setTimeout(wait, 50) : process.exit(130)); wait();
+});
+process.on('exit', () => { for (const c of children) try { c.kill('SIGKILL'); } catch {} });
+const track = (p) => { children.add(p); p.on('close', () => children.delete(p)); return p; };
+const run = (bin, a, extra = {}) => new Promise((res) => { const p = track(spawn(bin, a, {stdio: ['ignore', 'inherit', 'inherit'], ...extra})); p.on('close', (c, sig) => res(exitCode(c, sig))); });
 // a child killed by a signal (crash) closes with code null: report it and fail instead of exiting 0
-const exitCode = (c, sig) => { if (sig) process.stderr.write(`metalreel: ${path.basename(BIN)} was killed by ${sig}\n`); return c ?? 1; };
+const exitCode = (c, sig) => { if (sig && !stopping) process.stderr.write(`metalreel: ${path.basename(BIN)} was killed by ${sig}\n`); return c ?? 1; };
+// the renderer removes its .<name>.partial.* files itself, except when it is SIGKILLed or crashes
+let partialsOf = null;
+process.on('exit', (code) => { if (code !== 0 && partialsOf) for (const x of ['.video.mp4', '.audio.m4a', '.mp4']) fs.rmSync(path.join(path.dirname(partialsOf), `.${path.basename(partialsOf)}.partial${x}`), {force: true}); });
 
 // ── 3) native ────────────────────────────────────────────────────────────────
 if (MODE === 'native') {
 	if (cmd === 'compositions') process.exit(await run(BIN, ['compositions', '--bundle', BUNDLE]));
 	const comp = positional[0] ?? die('missing composition id');
 	const out = path.resolve(opt.out ?? path.join(PROJECT, 'out', `${comp}-native.mp4`));
-	const a = ['render', '--bundle', BUNDLE, '--comp', comp, ...passthrough(['frames', 'codec', 'bitrate', 'props', 'dump-ops', 'no-webkit', 'muted'])];
+	const a = ['render', '--bundle', BUNDLE, '--comp', comp, ...passthrough(['frames', 'codec', 'bitrate', 'props', 'dump-ops', 'no-webkit', 'muted', ...GUARD])];
 	if (cmd === 'still') a.push('--still', String(opt.frame ?? 0), '--png', path.resolve(opt.png ?? `${comp}.png`)); else a.push('--out', out);
+	if (cmd !== 'still') partialsOf = out;
 	const code = await run(BIN, a);
 	process.stderr.write(`total ${elapsed()} (bundle cache + render)\n`);
 	process.exit(code);
@@ -111,14 +139,27 @@ if (MODE === 'hybrid') {
 	if (cmd === 'still') { a = b = +(opt.frame ?? 0); }
 	else if (opt.frames) { const p = String(opt.frames).split('-').map(Number); a = p[0]; b = Number.isFinite(p[1]) ? p[1] : p[0]; }
 	b = Math.min(b, comp.durationInFrames - 1);
-	const tabs = String(opt.tabs ?? Math.max(4, Math.min(12, os.cpus().length - 4)));
+	// one Chrome tab takes roughly 300–800 MB at 1080×1920: cap by memory (35 % of RAM at 700 MB a tab) as well as by cores
+	const memTabs = Math.floor(os.totalmem() * 0.35 / 700e6);
+	const autoTabs = Math.max(memTabs >= 2 ? 2 : 1, Math.min(12, os.cpus().length - 4, memTabs));
+	const tabs = cmd === 'still' ? '1' : String(opt.tabs ?? autoTabs);
+	if (cmd !== 'still') process.stderr.write(`hybrid: ${tabs} Chrome tab${tabs === '1' ? '' : 's'}${opt.tabs ? ' (--tabs)' : ` (${os.cpus().length} cores, ${Math.round(os.totalmem() / 2 ** 30)} GB RAM; override with --tabs N)`}\n`);
 	const exe = chrome ?? die('could not locate Chrome; pass --chrome');
-	const ex = spawn(process.execPath, [path.join(ROOT, 'js/hybrid/extract.mjs'), '--bundle', BUNDLE, '--comp', id, '--start', String(a), '--count', String(b - a + 1), '--tabs', cmd === 'still' ? '1' : tabs,
-		'--w', String(comp.width), '--h', String(comp.height), '--fps', String(comp.fps), '--dur', String(comp.durationInFrames), '--props', props, '--chrome', exe], {stdio: ['ignore', 'pipe', 'inherit']});
-	const drawArgs = cmd === 'still' ? ['draw', '--png-frame', String(a), '--png', path.resolve(opt.png ?? `${id}.png`)] : ['draw', '--out', path.resolve(opt.out ?? path.join(PROJECT, 'out', `${id}-hybrid.mp4`)), ...passthrough(['codec', 'bitrate'])];
-	const dr = spawn(BIN, drawArgs, {stdio: ['pipe', 'inherit', 'inherit']});
+	const RASTER = fs.mkdtempSync(path.join(os.tmpdir(), 'metalreel-raster-')); // Chrome-drawn PNGs, read by draw
+	process.on('exit', () => fs.rmSync(RASTER, {recursive: true, force: true}));
+	const ex = track(spawn(process.execPath, [path.join(ROOT, 'js/hybrid/extract.mjs'), '--bundle', BUNDLE, '--comp', id, '--start', String(a), '--count', String(b - a + 1), '--tabs', tabs,
+		'--w', String(comp.width), '--h', String(comp.height), '--fps', String(comp.fps), '--dur', String(comp.durationInFrames), '--props', props, '--chrome', exe, '--raster-dir', RASTER, ...(opt.background ? ['--background', '1'] : [])], {stdio: ['ignore', 'pipe', 'inherit']}));
+	const out = path.resolve(opt.out ?? path.join(PROJECT, 'out', `${id}-hybrid.mp4`));
+	const drawArgs = cmd === 'still' ? ['draw', '--png-frame', String(a), '--png', path.resolve(opt.png ?? `${id}.png`)] : ['draw', '--out', out, ...passthrough(['codec', 'bitrate', ...GUARD])];
+	if (cmd !== 'still') partialsOf = out;
+	const dr = track(spawn(BIN, drawArgs, {stdio: ['pipe', 'inherit', 'inherit']}));
 	ex.stdout.pipe(dr.stdin);
 	dr.stdin.on('error', () => {});
+	// If draw dies, nobody reads Chrome's output any more: extract.mjs would wait on the full pipe forever with Chrome running.
+	// Stop it (it closes Chrome and removes its temp files). If extract dies, draw sees a short stream and fails by itself;
+	// stop it anyway so it cannot finish a truncated file.
+	dr.on('close', (c) => { ex.stdout.unpipe(dr.stdin); ex.stdout.resume(); if (c !== 0 && ex.exitCode === null) ex.kill('SIGTERM'); });
+	ex.on('close', (c) => { if (c !== 0 && dr.exitCode === null && !stopping) dr.kill('SIGTERM'); });
 	const [ce, cd] = await Promise.all([new Promise((r) => ex.on('close', (c, sig) => r(c ?? 1))), new Promise((r) => dr.on('close', (c, sig) => r(exitCode(c, sig))))]);
 	process.stderr.write(`total ${elapsed()}\n`);
 	process.exit(cd !== 0 ? cd : (cmd === 'still' ? 0 : ce));

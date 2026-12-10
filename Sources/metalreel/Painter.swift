@@ -298,6 +298,7 @@ final class Prefetcher {
 	/// running (an AVAssetReaderOutput does not keep its reader alive; releasing the reader under it crashes).
 	init(_ r: AVAssetReader, _ o: AVAssetReaderTrackOutput, capacity: Int = 6) {
 		Thread.detachNewThread { [self] in
+			pthread_set_qos_class_self_np(Session.qos.rawValue, 0)
 			// this thread lives as long as the reader: drain its autorelease pool per sample, not at thread exit
 			while autoreleasepool(invoking: { () -> Bool in
 				guard let s = o.copyNextSampleBuffer() else { return false }
@@ -383,13 +384,45 @@ let hlgLUT: Data = {
 	return d.withUnsafeBufferPointer { Data(buffer: $0) }
 }()
 
+// -- Caches -------------------------------------------------------------------
+/// Cache bounded by bytes and entries. Over a bound it evicts the least recently used entries (down to 80 % of the bounds),
+/// not everything at once, so a long render with many distinct images, gradients or texts stays within a known size.
+final class ByteLRU<V> {
+	private var map: [String: (v: V, cost: Int, used: Int)] = [:]
+	private var tick = 0
+	private(set) var bytes = 0
+	let maxBytes: Int, maxCount: Int
+	var onEvict: ((V) -> Void)?
+	init(maxBytes: Int, maxCount: Int) { self.maxBytes = maxBytes; self.maxCount = maxCount }
+	var count: Int { map.count }
+	func get(_ k: String) -> V? {
+		guard let e = map[k] else { return nil }
+		tick += 1; map[k]!.used = tick; return e.v
+	}
+	func set(_ k: String, _ v: V, cost: Int) {
+		tick += 1
+		if let old = map.updateValue((v, cost, tick), forKey: k) { bytes -= old.cost }
+		bytes += cost
+		if bytes > maxBytes || map.count > maxCount { evict() }
+	}
+	private func evict() {
+		for (k, e) in map.sorted(by: { $0.value.used < $1.value.used }) {
+			if bytes <= maxBytes * 4 / 5 && map.count <= maxCount * 4 / 5 { break }
+			map.removeValue(forKey: k); bytes -= e.cost; onEvict?(e.v)
+		}
+	}
+}
+/// Bytes a cached image holds once rendered (BGRA8).
+func cost(_ i: CIImage) -> Int { let e = i.extent; return e.isInfinite || e.isNull ? 0 : Int(e.width * e.height * 4) }
+
 // -- Painter ------------------------------------------------------------------
 final class Painter {
 	let W: Double, H: Double
 	let fonts: FontRegistry
-	private var images: [String: CIImage] = [:]
-	private var gradients: [String: CIImage] = [:]
-	private var texts: [String: (CIImage, Int)] = [:]
+	// at most about 2.2 GB in all (1080×1920 BGRA is 8.3 MB)
+	private let images = ByteLRU<CIImage>(maxBytes: 1 << 30, maxCount: 300)
+	private let gradients = ByteLRU<CIImage>(maxBytes: 256 << 20, maxCount: 200)
+	private let texts = ByteLRU<(CIImage, Int)>(maxBytes: 256 << 20, maxCount: 400)
 	var videos: [String: VideoSource] = [:]
 	private var videoUsed: [String: Int] = [:], frameNo = 0
 	var retained: [CMSampleBuffer] = [] // keep video frames alive until the GPU work finishes
@@ -462,10 +495,10 @@ final class Painter {
 			let w = Int(b[2].rounded(.up)), h = Int(b[3].rounded(.up))
 			let key = "\(gi)|\(w)|\(h)"
 			// multiple background layers: the first one listed is on top
-			let g = gradients[key] ?? {
+			let g = gradients.get(key) ?? {
 				var i = CIImage.empty()
 				for k in splitTopLevelCommas(Substring(gi)).reversed() { if let c = gradientImage(k, w, h) { i = CIImage(cgImage: c).composited(over: i) } }
-				i = persistent(i); if gradients.count > 200 { gradients.removeAll() }; gradients[key] = i; return i
+				i = persistent(i); gradients.set(key, i, cost: cost(i)); return i
 			}()
 			img = clip(g.transformed(by: CGAffineTransform(translationX: r.minX, y: r.minY)), r, radius).composited(over: img)
 		}
@@ -493,9 +526,9 @@ final class Painter {
 			if vs.hlg { cube.inputImage = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()]); src = cube.outputImage! }
 			else { src = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()]) } // like Chrome/Remotion: matrix conversion, no color management
 		} else if let path = op["src"] as? String {
-			src = images[path] ?? {
+			src = images.get(path) ?? {
 				guard let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let cg = CGImageSourceCreateImageAtIndex(s, 0, nil) else { return .empty() }
-				let i = persistent(CIImage(cgImage: cg)); if images.count > 300 { images.removeAll() }; images[path] = i; return i
+				let i = persistent(CIImage(cgImage: cg)); images.set(path, i, cost: cost(i)); return i
 			}()
 		} else { return nil }
 		let iw = src.extent.width, ih = src.extent.height
@@ -538,7 +571,7 @@ final class Painter {
 		let fx = b[0] - b[0].rounded(.down), fy = b[1] - b[1].rounded(.down)
 		let pad = Int(max(12, ((op["fs"] as? Double) ?? 16) * 0.8)) // don't clip diacritics / overflowing glyphs
 		let key = "\(s)|\(op["ff"] ?? "")|\(op["fw"] ?? "")|\(op["fs"] ?? "")|\(op["col"] ?? "")|\(ls)|\(Int(fx * 8))|\(Int(fy * 8))|\(Int(b[3]))"
-		let (img, ch) = texts[key] ?? {
+		let (img, ch) = texts.get(key) ?? {
 			let (attrText, font) = fonts.attributed(s, op["ff"] as? String ?? "", (op["fw"] as? Double) ?? 400, (op["fs"] as? Double) ?? 16, ((op["fi"] as? Int) ?? 0) == 1, cgColor(col), ls)
 			let line = CTLineCreateWithAttributedString(attrText)
 			let lw = CTLineGetTypographicBounds(line, nil, nil, nil)
@@ -548,9 +581,8 @@ final class Painter {
 			let base = Double(pad) + fy + chromeAscent(font, b[3])
 			c.textMatrix = .identity; c.textPosition = CGPoint(x: Double(pad) + fx, y: Double(ch) - base)
 			CTLineDraw(line, c)
-			let v = (CIImage(cgImage: c.makeImage()!), ch); texts[key] = v; return v
+			let v = (CIImage(cgImage: c.makeImage()!), ch); texts.set(key, v, cost: cw * ch * 4); return v
 		}()
-		if texts.count > 400 { texts.removeAll(keepingCapacity: true) }
 		let x0 = b[0].rounded(.down) - Double(pad), yTop = b[1].rounded(.down) - Double(pad)
 		var placed = img.transformed(by: CGAffineTransform(translationX: x0, y: H - yTop - Double(ch)))
 		// text-shadow: color + blur + offset, drawn under the text (the first shadow is on top)
@@ -569,15 +601,14 @@ final class Painter {
 		return placed
 	}
 
-	private var pngs: [String: CIImage] = [:]
+	private let pngs = ByteLRU<CIImage>(maxBytes: 512 << 20, maxCount: 300)
 	/// An element Chrome rasterized on its own (SVG, filter, clip-path...): place it as is
 	func prerendered(_ op: [String: Any]) -> CIImage? {
 		guard let path = op["png"] as? String else { return nil }
-		let img = pngs[path] ?? {
+		let img = pngs.get(path) ?? {
 			guard let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let cg = CGImageSourceCreateImageAtIndex(s, 0, nil) else { return .empty() }
-			let i = persistent(CIImage(cgImage: cg)); pngs[path] = i; return i
+			let i = persistent(CIImage(cgImage: cg)); pngs.set(path, i, cost: cost(i)); return i
 		}()
-		if pngs.count > 300 { pngs.removeAll(keepingCapacity: true) }
 		let b = op["b"] as! [Double]
 		return img.transformed(by: CGAffineTransform(translationX: b[0], y: H - b[1] - img.extent.height))
 	}
@@ -647,7 +678,7 @@ final class Painter {
 	/// Position and opacity are not part of the key; sub-pixel position is rounded to 1/4 pixel.
 	/// Persisting costs a synchronous GPU render, so only looks that are expensive to build (shadow, gradient, border, filter)
 	/// are sprites; a plain fill / rounded rect is drawn directly (e.g. waveform bars whose height changes every frame).
-	private var sprites: [String: CIImage] = [:]
+	private let sprites = ByteLRU<CIImage>(maxBytes: 192 << 20, maxCount: 2000)
 	func sprite(_ op: [String: Any]) -> CIImage? {
 		guard (op["t"] as? String) == "r", let b = op["b"] as? [Double], b[2] * b[3] <= 320 * 320,
 			op["sh"] != nil || op["gi"] != nil || op["br"] != nil || op["fl"] != nil else { return nil }
@@ -658,14 +689,13 @@ final class Painter {
 		if let r = op["r"] as? Double { local["r"] = q(r) }
 		var key = ""
 		for k in ["b", "r", "bg", "gi", "sh", "br", "fl"] { if let v = local[k] { key += "\(k)=\(v);" } }
-		let img = sprites[key] ?? {
+		let img = sprites.get(key) ?? {
 			var i = box(local)
 			if let fl = op["fl"] as? [String] { i = applyFilters(i, fl) }
 			// the local box lives in H-based coordinates: (0, H-...); pin it with a margin for overflowing blur/shadow
 			let e = i.extent.insetBy(dx: -2, dy: -2).integral
 			let s = persistent(i.cropped(to: e))
-			if sprites.count > 2000 { sprites.removeAll() }
-			sprites[key] = s; return s
+			sprites.set(key, s, cost: cost(s)); return s
 		}()
 		return img.transformed(by: CGAffineTransform(translationX: ix, y: -iy))
 	}

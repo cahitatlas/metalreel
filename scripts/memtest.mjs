@@ -5,14 +5,16 @@
 //
 //   node scripts/memtest.mjs [CompositionId=MemorySoak] [--project examples] [--label after] [--frames a-b]
 //        [--props '{"pip":false}'] [--interval 2] [--max-mb 9000] [--keep]
+//        [--max-memory 8G --max-decoder-memory 6G --max-swap-growth 8G | --no-memory-guard]   (passed to the renderer)
 //        --max-mb kills the render if either process exceeds it; --keep keeps the rendered video (deleted by default)
 //
 //   node scripts/memtest.mjs --chart [before] [after]   → docs/img/memory.svg from the two runs' JSON
 //
-// Writes bench/results/memory/<label>.csv and <label>.json. MemorySoak needs examples/public/media/talking-head-long.mp4,
+// Writes bench/results/memory/<label>.csv and <label>.json (paths under the repo or $HOME are stored relative / as ~). MemorySoak needs examples/public/media/talking-head-long.mp4,
 // which is made here from talking-head.mp4 (scripts/download-media.sh) with the ffmpeg bundled with Remotion.
 import {execFileSync, spawn} from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
@@ -26,6 +28,8 @@ const label = opt.label ?? 'run';
 const interval = Number(opt.interval ?? 2) * 1000;
 const maxMB = Number(opt['max-mb'] ?? 9000);
 const outDir = path.join(ROOT, 'bench/results/memory');
+/** results are committed to a public repo: no absolute paths (user name, folder layout) */
+const scrub = (s) => s.split(ROOT + '/').join('').split(ROOT).join('.').split(os.homedir()).join('~');
 fs.mkdirSync(outDir, {recursive: true});
 if (opt.chart) { const l = [...(opt.chart === true ? [] : [opt.chart]), ...positional]; chart(l[0] ?? 'before', l[1] ?? 'after'); process.exit(0); }
 
@@ -55,7 +59,7 @@ const isDecoder = (p) => p.comm.endsWith('/VTDecoderXPCService');
 const decodersBefore = new Set(procs().filter(isDecoder).map((p) => p.pid));
 const outFile = path.join(project, 'out', `${comp}-memtest.mp4`);
 const cli = [path.join(ROOT, 'js/cli/metalreel.mjs'), 'render', comp, '--project', project, '--muted', '--out', outFile];
-for (const k of ['frames', 'props', 'codec', 'bitrate']) if (opt[k]) cli.push('--' + k, opt[k]);
+for (const k of ['frames', 'props', 'codec', 'bitrate', 'max-memory', 'max-decoder-memory', 'max-swap-growth', 'no-memory-guard']) if (opt[k]) cli.push(...(opt[k] === true ? ['--' + k] : ['--' + k, opt[k]]));
 const t0 = Date.now();
 const child = spawn(process.execPath, cli, {stdio: ['ignore', 'pipe', 'pipe']});
 let frame = 0, done = '', frameLog = [[0, 0]], killed = '';
@@ -91,7 +95,7 @@ const timer = setInterval(() => {
 
 child.on('close', (code) => {
 	clearInterval(timer);
-	if (!opt.keep) for (const f of [outFile, path.join(path.dirname(outFile), `.${path.basename(outFile)}.video.mp4`)]) fs.rmSync(f, {force: true}); // 1.4 GB for the full soak
+	if (!opt.keep) for (const f of [outFile, ...['.video.mp4', '.audio.m4a', '.mp4'].map((x) => path.join(path.dirname(outFile), `.${path.basename(outFile)}.partial${x}`))]) fs.rmSync(f, {force: true}); // 1.4 GB for the full soak
 	// frame at each sample: interpolated between the encoder's progress lines (every 600 frames)
 	const fps = done.match(/\(([\d.]+) fps/)?.[1], total = +(done.match(/DONE native (\d+) frames in ([\d.]+) s/)?.[1] ?? 0);
 	if (total) frameLog.push([(Date.now() - t0) / 1000, total]);
@@ -107,7 +111,7 @@ child.on('close', (code) => {
 		seconds: (Date.now() - t0) / 1000, peakMetalreelMB: peak('metalreel'), peakDecoderMB: peak('decoder'), peakThreads: peak('threads'), swapStartMB: samples[0]?.swap, swapPeakMB: peak('swap'),
 		machine: sh('sysctl', ['-n', 'machdep.cpu.brand_string']).trim() + ', ' + Math.round(+sh('sysctl', ['-n', 'hw.memsize']) / 2 ** 30) + ' GB, macOS ' + sh('sw_vers', ['-productVersion']).trim(),
 		samples};
-	fs.writeFileSync(path.join(outDir, `${label}.json`), JSON.stringify(result, null, 1) + '\n');
+	fs.writeFileSync(path.join(outDir, `${label}.json`), scrub(JSON.stringify(result, null, 1)) + '\n');
 	console.error(`memtest ${label}: ${result.ok ? 'completed' : 'FAILED'}, ${result.framesRendered} frames, ${result.renderFps ?? '?'} fps, peak metalreel ${result.peakMetalreelMB} MB, peak decoder ${result.peakDecoderMB} MB, swap ${result.swapStartMB} → peak ${result.swapPeakMB} MB${killed ? ' — ' + killed : ''}`);
 	console.error(`wrote ${path.relative(process.cwd(), csv)} and ${label}.json`);
 	process.exit(code ?? 1);

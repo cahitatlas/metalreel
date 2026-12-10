@@ -87,7 +87,8 @@ node js/cli/metalreel.mjs render TitleCard --project examples
 ```
 
 Options: `--mode native|hybrid`, `--frames a-b`, `--props '{"name":"Sam"}'`, `--codec h264|hevc`,
-`--bitrate 8M`, `--muted`, `--no-webkit`, `--dump-ops file.ndjson` (to inspect the display list).
+`--bitrate 8M`, `--muted`, `--no-webkit`, `--dump-ops file.ndjson` (to inspect the display list),
+`--tabs N` (hybrid), `--background`, `--max-memory 8G`, `--max-decoder-memory 6G`, `--max-swap-growth 8G`, `--no-memory-guard`.
 
 ## Two modes
 
@@ -103,6 +104,22 @@ Options: `--mode native|hybrid`, `--frames a-b`, `--props '{"name":"Sam"}'`, `--
 Both modes paint and encode identically, so you can switch per composition and compare.
 
 Hybrid mode needs Chrome Headless Shell. If you don't pass `--chrome <path>` (or set `METALREEL_CHROME`), Remotion's `ensureBrowser()` downloads it once on first use. Native mode never starts a browser.
+
+## Memory and stability
+
+Long renders (30–60 min, 50k+ frames) run with a memory guard. About once a second it reads the memory ("Memory" in Activity Monitor) of the renderer, of the VideoToolbox decoder service it uses (`VTDecoderXPCService`, out of process) and system swap. If a limit is crossed, the render stops with exit code 3 and says which limit, the current values and the frame. The partial output is removed; an existing file at the output path is never touched (output is written to a hidden `.name.partial.*` file and renamed only on success, also on Ctrl-C and errors).
+
+| limit | default | flag | env |
+|---|---|---|---|
+| renderer | 8 GB | `--max-memory` | `METALREEL_MAX_MEMORY` |
+| decoder service | 6 GB | `--max-decoder-memory` | `METALREEL_MAX_DECODER_MEMORY` |
+| swap growth since the render started | 8 GB | `--max-swap-growth` | `METALREEL_MAX_SWAP_GROWTH` |
+
+Swap is limited by growth, not by total: other apps can already have used many GB of swap before the render starts. `--no-memory-guard` (or `METALREEL_NO_MEMORY_GUARD=1`) turns the limits off. `--background` renders at low priority (utility QoS, `nice` 10, low-priority GPU work; about 5 % slower on an idle Mac) so other apps stay responsive. The Mac does not idle-sleep during a render, and when it gets critically hot the render pauses until it cools down instead of failing. Hybrid mode picks the number of Chrome tabs from cores and RAM (about 700 MB per tab, at most 35 % of RAM) and prints it.
+
+What the guard is for: before the fix in `5dab980`, the decoder service grew by about 6 MB per frame (9.3 GB after ~1,500 frames); now the 46,000-frame soak test stays flat (decoder 169–294 MB, renderer 273–405 MB). Details and raw data: [bench/results/memory](bench/results/memory/README.md).
+
+![memory](docs/img/memory.svg)
 
 ## Benchmarks
 

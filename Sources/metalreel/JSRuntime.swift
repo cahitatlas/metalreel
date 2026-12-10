@@ -125,14 +125,18 @@ final class JSRuntime {
 	private var ready: Bool { ctx.objectForKeyedSubscript("remotion_renderReady")?.toBool() ?? false }
 	/// Run the event loop until `done()` holds with no immediate work left (or the timeout expires).
 	func settle(timeout: Double = 120, label: String, until done: () -> Bool) throws {
-		let t0 = Date(); var steps = 0
+		let t0 = Date(); var steps = 0, idleSince: Date?
 		while true {
 			let r = step.call(withArguments: [])!.toDouble()
 			if r == 0 { steps += 1; if steps > 5_000_000 { throw RuntimeError("\(label): event loop never went idle") }; continue }
 			if let cancelled = ctx.objectForKeyedSubscript("remotion_cancelledError"), !cancelled.isUndefined, !cancelled.isNull { throw RuntimeError("\(label): render cancelled: \(cancelled.toString() ?? "?")") }
 			if done() { return }
 			if Date().timeIntervalSince(t0) > timeout { throw RuntimeError("\(label): timed out after \(Int(timeout)) s (delayRender handles: \(pendingHandles()))") }
-			if r < 0 { usleep(200) } else { usleep(useconds_t(min(r, 2) * 1000)) } // waiting on a timer
+			if r > 0 { idleSince = nil; usleep(useconds_t(min(r, 2) * 1000)); continue } // waiting on a timer
+			// no task and no timer: nothing native posts work into JS, so the state cannot change any more
+			let now = Date(); idleSince = idleSince ?? now
+			if now.timeIntervalSince(idleSince!) > 2 { throw RuntimeError("\(label): JavaScript went idle without finishing (no pending task or timer; delayRender handles: \(pendingHandles()))") }
+			usleep(1000)
 		}
 	}
 	func settleReady(label: String) throws { try settle(label: label) { ready } }
