@@ -294,15 +294,20 @@ final class Prefetcher {
 	private var queue: [CMSampleBuffer] = []
 	private var finished = false, cancelled = false
 	private let lock = NSCondition()
-	init(_ o: AVAssetReaderTrackOutput, capacity: Int = 6) {
+	/// The thread owns the reader: it is cancelled and released here, on this thread, never while copyNextSampleBuffer is
+	/// running (an AVAssetReaderOutput does not keep its reader alive; releasing the reader under it crashes).
+	init(_ r: AVAssetReader, _ o: AVAssetReaderTrackOutput, capacity: Int = 6) {
 		Thread.detachNewThread { [self] in
-			while let s = o.copyNextSampleBuffer() {
-				if CMSampleBufferGetImageBuffer(s) == nil { emptySampleCount += 1; if emptySampleCount <= 20 { FileHandle.standardError.write("[video] sample without image buffer pts=\(s.presentationTimeStamp.seconds)\n".data(using: .utf8)!) }; continue }
-				lock.lock()
+			// this thread lives as long as the reader: drain its autorelease pool per sample, not at thread exit
+			while autoreleasepool(invoking: { () -> Bool in
+				guard let s = o.copyNextSampleBuffer() else { return false }
+				if CMSampleBufferGetImageBuffer(s) == nil { emptySampleCount += 1; if emptySampleCount <= 20 { FileHandle.standardError.write("[video] sample without image buffer pts=\(s.presentationTimeStamp.seconds)\n".data(using: .utf8)!) }; return true }
+				lock.lock(); defer { lock.unlock() }
 				while queue.count >= capacity && !cancelled { lock.wait() }
-				if cancelled { lock.unlock(); break }
-				queue.append(s); lock.broadcast(); lock.unlock()
-			}
+				if cancelled { return false }
+				queue.append(s); lock.broadcast(); return true
+			}) {}
+			if r.status == .reading { r.cancelReading() }
 			lock.lock(); finished = true; lock.broadcast(); lock.unlock()
 		}
 	}
@@ -312,7 +317,8 @@ final class Prefetcher {
 		if queue.isEmpty { return nil }
 		let s = queue.removeFirst(); lock.broadcast(); return s
 	}
-	func stop() { lock.lock(); cancelled = true; lock.broadcast(); lock.unlock() }
+	/// Drops queued frames and wakes the thread, which then cancels the reader and exits.
+	func stop() { lock.lock(); cancelled = true; queue.removeAll(); lock.broadcast(); lock.unlock() }
 }
 
 final class VideoSource {
@@ -330,7 +336,7 @@ final class VideoSource {
 		hlg = tf == (kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String)
 	}
 	private func openReader(_ t: Double) {
-		prefetcher?.stop(); reader?.cancelReading()
+		prefetcher?.stop()
 		let r = try! AVAssetReader(asset: asset)
 		let o = AVAssetReaderTrackOutput(track: track, outputSettings: [
 			kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -340,8 +346,11 @@ final class VideoSource {
 		r.add(o)
 		r.timeRange = CMTimeRange(start: CMTime(seconds: max(0, t - 1 / fps), preferredTimescale: 600), duration: .positiveInfinity)
 		r.startReading()
-		reader = r; prefetcher = Prefetcher(o); cur = nil; next = prefetcher!.take()
+		reader = r; prefetcher = Prefetcher(r, o); cur = nil; next = prefetcher!.take()
 	}
+	/// Stop decoding and release the reader, the prefetch thread and the frames it holds.
+	func close() { prefetcher?.stop(); prefetcher = nil; reader = nil; cur = nil; next = nil }
+	deinit { close() }
 	func frame(_ t: Double) -> CMSampleBuffer? {
 		let limit = t + min(0.25 / fps, 0.0015) // like Remotion: the last frame whose timestamp is <= t (tiny slack for timebase rounding)
 		if reader == nil || (cur.map { $0.presentationTimeStamp.seconds > limit } ?? false) || (next.map { limit - $0.presentationTimeStamp.seconds > 2 } ?? false) { openReader(t) }
@@ -382,6 +391,7 @@ final class Painter {
 	private var gradients: [String: CIImage] = [:]
 	private var texts: [String: (CIImage, Int)] = [:]
 	var videos: [String: VideoSource] = [:]
+	private var videoUsed: [String: Int] = [:], frameNo = 0
 	var retained: [CMSampleBuffer] = [] // keep video frames alive until the GPU work finishes
 	let cube = CIFilter.colorCube()
 
@@ -455,7 +465,7 @@ final class Painter {
 			let g = gradients[key] ?? {
 				var i = CIImage.empty()
 				for k in splitTopLevelCommas(Substring(gi)).reversed() { if let c = gradientImage(k, w, h) { i = CIImage(cgImage: c).composited(over: i) } }
-				i = persistent(i); gradients[key] = i; return i
+				i = persistent(i); if gradients.count > 200 { gradients.removeAll() }; gradients[key] = i; return i
 			}()
 			img = clip(g.transformed(by: CGAffineTransform(translationX: r.minX, y: r.minY)), r, radius).composited(over: img)
 		}
@@ -477,6 +487,7 @@ final class Painter {
 		var src: CIImage
 		if let v = op["v"] as? [String: Any], let path = v["src"] as? String, let t = v["time"] as? Double {
 			let vs = videos[path] ?? { let k = VideoSource(URL(fileURLWithPath: path)); videos[path] = k; return k }()
+			videoUsed[path] = frameNo
 			guard let sb = vs.frame(t), let pb = CMSampleBufferGetImageBuffer(sb) else { return nil }
 			retained.append(sb)
 			if vs.hlg { cube.inputImage = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()]); src = cube.outputImage! }
@@ -484,7 +495,7 @@ final class Painter {
 		} else if let path = op["src"] as? String {
 			src = images[path] ?? {
 				guard let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let cg = CGImageSourceCreateImageAtIndex(s, 0, nil) else { return .empty() }
-				let i = persistent(CIImage(cgImage: cg)); images[path] = i; return i
+				let i = persistent(CIImage(cgImage: cg)); if images.count > 300 { images.removeAll() }; images[path] = i; return i
 			}()
 		} else { return nil }
 		let iw = src.extent.width, ih = src.extent.height
@@ -703,6 +714,9 @@ final class Painter {
 			}
 		}
 		finishGroup()
+		// a video that has not been on screen for 5 s gives back its decoder session and prefetched frames (reopened if it returns)
+		frameNo += 1
+		if frameNo % 30 == 0 { for (p, f) in videoUsed where frameNo - f > 150 { videos.removeValue(forKey: p)?.close(); videoUsed.removeValue(forKey: p) } }
 		return img.cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
 	}
 }

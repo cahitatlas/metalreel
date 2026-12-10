@@ -1,0 +1,33 @@
+{
+ "label": "stress-poolonly",
+ "comp": "MemorySoak",
+ "frames": "0-19999",
+ "props": "{\"pip\":true,\"pipLoop\":3}",
+ "ok": false,
+ "exitCode": 1,
+ "killed": null,
+ "done": null,
+ "renderFps": null,
+ "framesRendered": 0,
+ "seconds": 1.931,
+ "peakMetalreelMB": 245,
+ "peakDecoderMB": 179,
+ "peakThreads": 32,
+ "swapStartMB": 11691.6,
+ "swapPeakMB": 11691.6,
+ "machine": "Apple M5 Max, 36 GB, macOS 27.0",
+ "samples": [
+  {
+   "t": 1,
+   "frameLogged": 0,
+   "metalreel": 245,
+   "metalreelRss": 150.2,
+   "decoder": 179,
+   "decoderRss": 81.1,
+   "decoders": 1,
+   "threads": 32,
+   "swap": 11691.6,
+   "frame": 0
+  }
+ ]
+}

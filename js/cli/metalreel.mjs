@@ -79,7 +79,9 @@ if (!fs.existsSync(BIN) || Math.max(...swiftSources.map((f) => fs.statSync(f).mt
 }
 
 const passthrough = (keys) => keys.flatMap((k) => (opt[k] !== undefined && opt[k] !== true ? ['--' + k, String(opt[k])] : opt[k] === true ? ['--' + k] : []));
-const run = (bin, a, extra = {}) => new Promise((res) => { const p = spawn(bin, a, {stdio: ['ignore', 'inherit', 'inherit'], ...extra}); p.on('close', res); });
+const run = (bin, a, extra = {}) => new Promise((res) => { const p = spawn(bin, a, {stdio: ['ignore', 'inherit', 'inherit'], ...extra}); p.on('close', (c, sig) => res(exitCode(c, sig))); });
+// a child killed by a signal (crash) closes with code null: report it and fail instead of exiting 0
+const exitCode = (c, sig) => { if (sig) process.stderr.write(`metalreel: ${path.basename(BIN)} was killed by ${sig}\n`); return c ?? 1; };
 
 // ── 3) native ────────────────────────────────────────────────────────────────
 if (MODE === 'native') {
@@ -117,7 +119,7 @@ if (MODE === 'hybrid') {
 	const dr = spawn(BIN, drawArgs, {stdio: ['pipe', 'inherit', 'inherit']});
 	ex.stdout.pipe(dr.stdin);
 	dr.stdin.on('error', () => {});
-	const [ce, cd] = await Promise.all([new Promise((r) => ex.on('close', r)), new Promise((r) => dr.on('close', r))]);
+	const [ce, cd] = await Promise.all([new Promise((r) => ex.on('close', (c, sig) => r(c ?? 1))), new Promise((r) => dr.on('close', (c, sig) => r(exitCode(c, sig))))]);
 	process.stderr.write(`total ${elapsed()}\n`);
 	process.exit(cd !== 0 ? cd : (cmd === 'still' ? 0 : ce));
 }

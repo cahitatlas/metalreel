@@ -1,0 +1,106 @@
+{
+ "label": "bisect-A-mainpool",
+ "comp": "MemorySoak",
+ "frames": "0-2399",
+ "exitCode": 0,
+ "killed": null,
+ "done": "DONE native 2400 frames in 8.59 s (279.4 fps incl. boot 0.08 s) → examples/out/MemorySoak-memtest.mp4 74.7 MB, audio clips: 0 | js 5.89 s, layout 0.69 s, paint-graph 1.59 s, encode+audio 0.23 s",
+ "renderFps": 279.4,
+ "framesRendered": 2400,
+ "seconds": 8.882,
+ "peakMetalreelMB": 337,
+ "peakDecoderMB": 249,
+ "swapStartMB": 8645.4,
+ "swapPeakMB": 8645.4,
+ "machine": "Apple M5 Max, 36 GB, macOS 27.0",
+ "samples": [
+  {
+   "t": 1,
+   "frameLogged": 0,
+   "metalreel": 302,
+   "metalreelRss": 172.1,
+   "decoder": 216,
+   "decoderRss": 85.8,
+   "decoders": 1,
+   "swap": 8645.4,
+   "frame": 225
+  },
+  {
+   "t": 2,
+   "frameLogged": 0,
+   "metalreel": 273,
+   "metalreelRss": 222.6,
+   "decoder": 246,
+   "decoderRss": 88.4,
+   "decoders": 1,
+   "swap": 8645.4,
+   "frame": 450
+  },
+  {
+   "t": 3,
+   "frameLogged": 600,
+   "metalreel": 322,
+   "metalreelRss": 204.8,
+   "decoder": 246,
+   "decoderRss": 89.6,
+   "decoders": 1,
+   "swap": 8645.4,
+   "frame": 697
+  },
+  {
+   "t": 4,
+   "frameLogged": 600,
+   "metalreel": 302,
+   "metalreelRss": 185.7,
+   "decoder": 248,
+   "decoderRss": 92.2,
+   "decoders": 1,
+   "swap": 8645.4,
+   "frame": 987
+  },
+  {
+   "t": 5,
+   "frameLogged": 1200,
+   "metalreel": 284,
+   "metalreelRss": 167.2,
+   "decoder": 246,
+   "decoderRss": 90.7,
+   "decoders": 1,
+   "swap": 8645.4,
+   "frame": 1277
+  },
+  {
+   "t": 6,
+   "frameLogged": 1200,
+   "metalreel": 337,
+   "metalreelRss": 222.8,
+   "decoder": 248,
+   "decoderRss": 93.8,
+   "decoders": 1,
+   "swap": 8645.4,
+   "frame": 1566
+  },
+  {
+   "t": 7,
+   "frameLogged": 1800,
+   "metalreel": 317,
+   "metalreelRss": 203.8,
+   "decoder": 249,
+   "decoderRss": 95.4,
+   "decoders": 1,
+   "swap": 8645.4,
+   "frame": 1856
+  },
+  {
+   "t": 8,
+   "frameLogged": 1800,
+   "metalreel": 296,
+   "metalreelRss": 183.9,
+   "decoder": 214,
+   "decoderRss": 92.9,
+   "decoders": 1,
+   "swap": 8645.4,
+   "frame": 2151
+  }
+ ]
+}

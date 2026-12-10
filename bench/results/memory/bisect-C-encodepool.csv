@@ -1,0 +1,5 @@
+t_s,frame_logged,metalreel_footprint_mb,metalreel_rss_mb,decoder_footprint_mb,decoder_rss_mb,decoders,swap_used_mb
+1,0,302,175.4,1024,89.4,1,8629.4
+2,0,362,244.2,2872,102.3,1,8629.4
+3,600,419,304.5,4552,108.3,1,8629.4
+4,600,480,362,6368,111.7,1,8629.4

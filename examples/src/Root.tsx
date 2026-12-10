@@ -10,6 +10,7 @@ import {CodeWalkthrough} from './compositions/CodeWalkthrough';
 import {ProductPromo} from './compositions/ProductPromo';
 import {PhotoSlideshow} from './compositions/PhotoSlideshow';
 import {LongForm} from './compositions/LongForm';
+import {MemorySoak, memorySoakDefaults} from './compositions/MemorySoak';
 import {FeatureCheck, featureCheckDefaults, featureCheckMetadata} from './compositions/FeatureCheck';
 
 export const Root: React.FC = () => (
@@ -38,5 +39,7 @@ export const Root: React.FC = () => (
 		<Composition id="LongForm" component={LongForm} width={1920} height={1080} fps={30} durationInFrames={9000} />
 		{/* native coverage check: calculateMetadata, Series/Freeze, RTL, bg-image, inline styles, Img, zIndex/transform, justify/grid */}
 		<Composition id="FeatureCheck" component={FeatureCheck} width={1920} height={1080} fps={30} durationInFrames={120} defaultProps={featureCheckDefaults} calculateMetadata={featureCheckMetadata} />
+		{/* memory soak test for scripts/memtest.mjs: 32 minutes of continuous OffthreadVideo + a looping PiP (needs media/talking-head-long.mp4) */}
+		<Composition id="MemorySoak" component={MemorySoak} width={1920} height={1080} fps={24} durationInFrames={46000} defaultProps={memorySoakDefaults} />
 	</>
 );

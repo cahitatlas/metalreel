@@ -1,0 +1,45 @@
+{
+ "label": "stress-head",
+ "comp": "MemorySoak",
+ "frames": "0-19999",
+ "props": "{\"pip\":true,\"pipLoop\":3}",
+ "ok": false,
+ "exitCode": 1,
+ "killed": null,
+ "done": null,
+ "renderFps": null,
+ "framesRendered": 0,
+ "seconds": 2.078,
+ "peakMetalreelMB": 265,
+ "peakDecoderMB": 381,
+ "peakThreads": 37,
+ "swapStartMB": 10115.6,
+ "swapPeakMB": 10115.6,
+ "machine": "Apple M5 Max, 36 GB, macOS 27.0",
+ "samples": [
+  {
+   "t": 1,
+   "frameLogged": 0,
+   "metalreel": 265,
+   "metalreelRss": 116.1,
+   "decoder": 295,
+   "decoderRss": 80.9,
+   "decoders": 1,
+   "threads": 37,
+   "swap": 10115.6,
+   "frame": 0
+  },
+  {
+   "t": 2,
+   "frameLogged": 0,
+   "metalreel": null,
+   "metalreelRss": 133.9,
+   "decoder": 381,
+   "decoderRss": 94.6,
+   "decoders": 1,
+   "threads": 0,
+   "swap": 10067.6,
+   "frame": 0
+  }
+ ]
+}

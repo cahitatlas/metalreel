@@ -1,0 +1,62 @@
+{
+ "label": "bisect-D-videoimagepool",
+ "comp": "MemorySoak",
+ "frames": "0-2399",
+ "exitCode": null,
+ "killed": "stopped at 4 s, frame ~600: metalreel 477 MB, decoder 6327 MB > 6000 MB",
+ "done": null,
+ "renderFps": null,
+ "framesRendered": 600,
+ "seconds": 4.152,
+ "peakMetalreelMB": 477,
+ "peakDecoderMB": 6327,
+ "swapStartMB": 8605.4,
+ "swapPeakMB": 8605.4,
+ "machine": "Apple M5 Max, 36 GB, macOS 27.0",
+ "samples": [
+  {
+   "t": 1,
+   "frameLogged": 0,
+   "metalreel": 306,
+   "metalreelRss": 174,
+   "decoder": 1022,
+   "decoderRss": 88.8,
+   "decoders": 1,
+   "swap": 8605.4,
+   "frame": 232
+  },
+  {
+   "t": 2,
+   "frameLogged": 0,
+   "metalreel": 357,
+   "metalreelRss": 243.7,
+   "decoder": 2877,
+   "decoderRss": 101.2,
+   "decoders": 1,
+   "swap": 8605.4,
+   "frame": 463
+  },
+  {
+   "t": 3,
+   "frameLogged": 600,
+   "metalreel": 421,
+   "metalreelRss": 306.3,
+   "decoder": 4548,
+   "decoderRss": 110.5,
+   "decoders": 1,
+   "swap": 8605.4,
+   "frame": 600
+  },
+  {
+   "t": 4,
+   "frameLogged": 600,
+   "metalreel": 477,
+   "metalreelRss": 359.8,
+   "decoder": 6327,
+   "decoderRss": 111.6,
+   "decoders": 1,
+   "swap": 8605.4,
+   "frame": 600
+  }
+ ]
+}

@@ -100,12 +100,18 @@ func renderNative() throws {
 	try? FileManager.default.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
 	let enc = try FrameEncoder(ctx: ctx, width: comp.width, height: comp.height, fps: comp.fps, out: out, codec: args["codec"] ?? "h264", bitrate: args["bitrate"])
 	for f in first...last {
-		let (ops, assets) = try produce(f)
-		let p0 = Date()
-		painter.retained.removeAll(keepingCapacity: true)
-		let img = painter.frame(ops)
-		tPaint += Date().timeIntervalSince(p0)
-		enc.append(img, keep: painter.retained, assets: assets)
+		// One autorelease pool per frame. The loop runs on the main thread with no run loop, so nothing would drain the
+		// main pool until exit: every Core Image graph built from a video frame (transform, crop, composite…) leaves
+		// autoreleased CIImages that keep the decoded CVPixelBuffer alive, and VTDecoderXPCService keeps allocating new
+		// IOSurfaces (≈5 MB per frame at 1080p, never returned).
+		try autoreleasepool {
+			let (ops, assets) = try produce(f)
+			let p0 = Date()
+			painter.retained.removeAll(keepingCapacity: true)
+			let img = painter.frame(ops)
+			tPaint += Date().timeIntervalSince(p0)
+			enc.append(img, keep: painter.retained, assets: assets)
+		}
 	}
 	let r = try blocking { try await enc.finish(audio: !flags.contains("muted")) }
 	let total = Date().timeIntervalSince(t0)
@@ -144,9 +150,13 @@ func drawDisplayList() throws {
 	let enc = try FrameEncoder(ctx: ctx, width: W, height: H, fps: FPS, out: out, codec: args["codec"] ?? "h264", bitrate: args["bitrate"], inFlight: Int(args["parallel"] ?? "6") ?? 6)
 	var tRead = 0.0
 	while true {
-		let a = Date(); guard let k = next() else { break }; tRead += Date().timeIntervalSince(a)
-		painter.retained.removeAll(keepingCapacity: true)
-		enc.append(painter.frame(k["ops"] as! [[String: Any]]), keep: painter.retained, assets: (k["a"] as? [[String: Any]]) ?? [])
+		let more = autoreleasepool { () -> Bool in // one pool per frame, see renderNative()
+			let a = Date(); guard let k = next() else { return false }; tRead += Date().timeIntervalSince(a)
+			painter.retained.removeAll(keepingCapacity: true)
+			enc.append(painter.frame(k["ops"] as! [[String: Any]]), keep: painter.retained, assets: (k["a"] as? [[String: Any]]) ?? [])
+			return true
+		}
+		if !more { break }
 	}
 	let r = try blocking { try await enc.finish(audio: args["audio"] != "off") }
 	print(String(format: "DONE hybrid %d frames in %.2f s (%.1f fps) → %@ %.1f MB, audio clips: %d (waiting for Chrome %.1f s)", r.frames, r.seconds, Double(r.frames) / r.seconds, out.path, Double(r.bytes) / 1e6, r.audioClips, tRead))
